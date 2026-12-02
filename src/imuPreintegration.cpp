@@ -48,8 +48,11 @@ public:
 
     TransformFusion(const rclcpp::NodeOptions & options) : ParamServer("lio_sam_transformFusion", options)
     {
-        tfBuffer = std::make_shared<tf2_ros::Buffer>(get_clock());
-        tfListener = std::make_shared<tf2_ros::TransformListener>(*tfBuffer);
+        if (publishTf)
+        {
+            tfBuffer = std::make_shared<tf2_ros::Buffer>(get_clock());
+            tfListener = std::make_shared<tf2_ros::TransformListener>(*tfBuffer);
+        }
 
         callbackGroupImuOdometry = create_callback_group(
             rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -73,7 +76,10 @@ public:
         pubImuOdometry = create_publisher<nav_msgs::msg::Odometry>(odomTopic, qos_imu);
         pubImuPath = create_publisher<nav_msgs::msg::Path>("lio_sam/imu/path", qos);
 
-        tfBroadcaster = std::make_unique<tf2_ros::TransformBroadcaster>(this);
+        if (publishTf)
+        {
+            tfBroadcaster = std::make_unique<tf2_ros::TransformBroadcaster>(this);
+        }
     }
 
     Eigen::Isometry3d odom2affine(nav_msgs::msg::Odometry odom)
@@ -124,26 +130,36 @@ public:
         laserOdometry.pose.pose.orientation = t.transform.rotation;
         pubImuOdometry->publish(laserOdometry);
 
-        // publish tf
-        if(lidarFrame != baselinkFrame)
+        if (publishTf)
         {
-            try
+            bool haveLidarToBase = true;
+            if(lidarFrame != baselinkFrame)
             {
-                tf2::fromMsg(tfBuffer->lookupTransform(
-                    lidarFrame, baselinkFrame, rclcpp::Time(0)), lidar2Baselink);
+                try
+                {
+                    tf2::fromMsg(tfBuffer->lookupTransform(
+                        lidarFrame, baselinkFrame, rclcpp::Time(0)), lidar2Baselink);
+                }
+                catch (tf2::TransformException ex)
+                {
+                    RCLCPP_ERROR(get_logger(), "%s", ex.what());
+                    haveLidarToBase = false;
+                }
+                if (haveLidarToBase)
+                {
+                    tf2::Stamped<tf2::Transform> tb(
+                        tCur * lidar2Baselink, tf2_ros::fromMsg(odomMsg->header.stamp), odometryFrame);
+                    tCur = tb;
+                }
             }
-            catch (tf2::TransformException ex)
+            if (haveLidarToBase)
             {
-                RCLCPP_ERROR(get_logger(), "%s", ex.what());
+                geometry_msgs::msg::TransformStamped ts;
+                tf2::convert(tCur, ts);
+                ts.child_frame_id = baselinkFrame;
+                tfBroadcaster->sendTransform(ts);
             }
-            tf2::Stamped<tf2::Transform> tb(
-                tCur * lidar2Baselink, tf2_ros::fromMsg(odomMsg->header.stamp), odometryFrame);
-            tCur = tb;
         }
-        geometry_msgs::msg::TransformStamped ts;
-        tf2::convert(tCur, ts);
-        ts.child_frame_id = baselinkFrame;
-        tfBroadcaster->sendTransform(ts);
 
         // publish IMU path
         static nav_msgs::msg::Path imuPath;
